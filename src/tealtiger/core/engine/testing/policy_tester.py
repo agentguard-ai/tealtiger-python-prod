@@ -91,8 +91,24 @@ class PolicyTester:
         start_time = time.perf_counter()
 
         try:
-            # Execute policy evaluation
-            decision = self.engine.evaluate(test_case.context)
+            # `evaluate_with_mode`, not `evaluate`. TealEngine has no `evaluate()` and
+            # never has; this line called it anyway, so running a suite against a real
+            # engine reported every case as FAILED with
+            # "'TealEngine' object has no attribute 'evaluate'".
+            #
+            # That is a worse failure than a crash. The exception is caught below and
+            # recorded as a test failure, so the output looks like a policy that denies
+            # when it should allow, rather than like a harness that cannot call its own
+            # engine.
+            #
+            # It survived because the tests supply a MockEngine defining `evaluate()`,
+            # so the suite only ever exercised a double more capable than the real class
+            # — the same way the missing `get_policies()` stayed hidden.
+            #
+            # Fixed here rather than by adding an `evaluate()` alias to the engine: a
+            # second entry point would have ambiguous mode semantics, and the README
+            # states plainly that no such method exists.
+            decision = self.engine.evaluate_with_mode(test_case.context)
 
             # Track tested policies
             if hasattr(decision, 'policy_id') and decision.policy_id:

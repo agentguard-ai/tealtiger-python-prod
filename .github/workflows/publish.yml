@@ -61,7 +61,7 @@ jobs:
     # the only reason a stale version constant was caught before 1.6.0 shipped.
     - name: Run linter
       run: |
-        ruff check src tests
+        ruff check src tests benchmarks
 
     - name: Run tests
       run: |

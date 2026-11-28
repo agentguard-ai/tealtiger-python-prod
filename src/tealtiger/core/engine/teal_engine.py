@@ -529,6 +529,27 @@ class TealEngine:
 
         return outcome
 
+    def get_policies(self) -> Dict[str, Any]:
+        """Return the policy document this engine was configured with.
+
+        Added because its absence broke the migration path this SDK published.
+        ``PolicyTestRunner.__init__`` calls ``engine.get_policies()`` to work out which
+        policies a test suite covers, so constructing it with a real ``TealEngine``
+        raised ``AttributeError`` — and ``PolicyTestRunner`` is exactly what 1.5.0's
+        release notes and the README tell callers to use instead of the stubbed
+        ``PolicyTester``.
+
+        The defect survived because the policy-tester tests supply a ``MockEngine`` that
+        defines ``get_policies()`` itself, so the suite exercised a double that was more
+        capable than the real class. A mock implementing a method the real object lacks
+        will hide its absence for as long as nobody tries the real one.
+
+        Returns the live mapping rather than a copy, matching ``get_mode_config()``
+        alongside it. Callers that mutate it change this engine's policy, which is worth
+        knowing and is not worth a defensive copy on a hot accessor.
+        """
+        return self.policies
+
     @staticmethod
     def rule_type_support() -> Mapping[str, str]:
         """What this engine claims to enforce, per rule type. §9.1.

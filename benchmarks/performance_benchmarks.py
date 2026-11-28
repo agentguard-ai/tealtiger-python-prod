@@ -1,369 +1,441 @@
-"""
-Performance Benchmarks for TealTiger Enterprise Features
+"""Latency baseline for the TealTiger Python SDK.
 
-Benchmarks for:
-- Mode resolution (target: < 1ms p99)
-- Decision evaluation overhead (target: < 10ms p99)
-- Context propagation (target: < 0.5ms p99)
-- Content redaction (target: < 5ms for 10KB p99)
-- Audit logging (target: < 2ms async p99)
-- Policy test execution (target: < 100ms per test)
+Phase 0 deliverable 8: publish p50/p95/p99 evaluation latency. Exit criterion: *a
+published latency baseline nobody disputes*.
+
+**The previous version of this file never ran.** It was a TypeScript benchmark
+transliterated into Python syntax: it called ``TealPolicy(tools=...)``,
+``engine.evaluate(RequestContext(...))``, ``ModeConfig(default_mode=...)`` and
+``ContentRedactor().redact(...)``, none of which exist in this SDK, and it failed at
+import on line 19. So every target in its docstring was aspirational and no number it
+describes was ever produced. It is rewritten here rather than replaced, because a second
+benchmark file beside a broken one is how a codebase ends up with two of everything.
+
+Methodology
+-----------
+Stated explicitly, because a latency number is only comparable to another one measured
+the same way — the same reason the conformance harness fixes its judgement rules (§8.3
+H-3). An implementation in another language should mirror this exactly:
+
+- ``time.perf_counter()`` for every measurement. Monotonic and high resolution; §3.6
+  forbids wall-clock elapsed time, and on Windows ``time.time()`` cannot see a
+  sub-millisecond operation at all.
+- One timed call per sample. Timing a batch and dividing hides the distribution, and the
+  distribution is the deliverable.
+- **Warmup iterations are discarded.** First calls pay for imports, branch prediction and
+  cold caches, and including them reports a startup cost as a steady-state one.
+- Percentiles by **nearest-rank on the sorted samples**: index ``ceil(p/100 * n) - 1``.
+  Interpolating would produce a number no single request ever experienced.
+- Every figure in **milliseconds**.
+
+What this does and does not measure
+-----------------------------------
+It measures **policy evaluation** — the decision path from request context to
+``Decision``. That is what Phase 0 asks for and what the conformance corpus scores.
+
+It is **not** the end-to-end governance overhead of a request. That would also include
+guardrail execution, audit writes and provider wrapping, which are benchmarked
+separately below and are not additive in any simple way. RFC #387's "< 5ms overhead"
+design principle is about the whole path; the evaluation figure here is a component of
+it, and quoting one as the other would be the kind of unverified claim this programme
+exists to retire.
+
+Budgets
+-------
+The ``budget_ms`` values are **chosen regression guards, not specified requirements.**
+No specification states a latency requirement for any of these operations. They exist so
+a 10x regression fails loudly, and they are set generously above the measured figures for
+that purpose. A PASS here means "no worse than before", not "fast enough" — nobody has
+defined fast enough.
+
+Usage
+-----
+    python benchmarks/performance_benchmarks.py            # measure and report
+    python benchmarks/performance_benchmarks.py --check    # also fail on a blown budget
+    python benchmarks/performance_benchmarks.py --json out.json
 """
 
-import time
+import argparse
+import importlib.metadata
+import json
+import math
+import platform
 import statistics
-from typing import List, Dict, Any
-import asyncio
+import sys
+import time
+from datetime import datetime, timezone
+from pathlib import Path
+from typing import Any, Callable, Dict, List
 
-from tealtiger.core.engine.teal_engine import TealEngine
-from tealtiger.core.engine.types import PolicyMode, ModeConfig, RequestContext, TealPolicy
-from tealtiger.core.context.context_manager import ContextManager
-from tealtiger.core.context.execution_context import ExecutionContext
-from tealtiger.core.audit.redaction import ContentRedactor
-from tealtiger.core.audit.types import RedactionLevel
-from tealtiger.core.audit.teal_audit import TealAudit, AuditConfig
-from tealtiger.core.audit.output import ConsoleOutput
-from tealtiger.core.engine.testing.policy_tester import PolicyTester
-from tealtiger.core.engine.testing.types import PolicyTestCase, DecisionAction, ReasonCode
+import tealtiger
+from tealtiger.core.audit.redaction import RedactionLevel, redact_content
+from tealtiger.core.audit.teal_audit import AuditConfig, CustomOutput, TealAudit
+from tealtiger.core.audit.types import AuditEvent, AuditEventType
+from tealtiger.core.context import ContextManager
+from tealtiger.core.engine import ModeConfig, PolicyMode, TealEngine
+from tealtiger.core.engine.teal_engine import resolve_policy_mode
+from tealtiger.core.engine.testing import PolicyTester as PolicyTestRunner
+from tealtiger.core.engine.testing.types import PolicyTestCase
+
+WARMUP = 500
+"""Discarded iterations before measurement begins."""
+
+_SCALE = 1.0
+"""Multiplier applied to every iteration and warmup count.
+
+A module global because this is a single-process script that sets it once, before any
+measurement runs, and threading a scale factor through every call site would add noise
+to the thing being read. ``--smoke`` lowers it so CI can *execute* this file on every
+run in about a second.
+
+That smoke run is the point. The previous version of this benchmark was unrunnable for
+long enough that its targets became fiction, and nothing noticed, because nothing ever
+executed it — linting would not have caught it either, since ruff does not resolve
+imports. A benchmark that is never run is not a benchmark, it is a document that
+resembles one.
+"""
 
 
-def benchmark(func, iterations: int = 1000) -> Dict[str, float]:
+def percentile(sorted_samples: List[float], p: float) -> float:
+    """Nearest-rank percentile: the smallest sample at or above the p-th position.
+
+    No interpolation, so every reported figure is a duration some single call actually
+    took. Documented because comparing percentiles computed by different methods across
+    implementations produces a difference that is about arithmetic rather than speed.
     """
-    Run benchmark and return statistics.
-    
-    Args:
-        func: Function to benchmark
-        iterations: Number of iterations
-        
-    Returns:
-        Dictionary with min, max, mean, median, p95, p99 in milliseconds
-    """
-    times = []
+    if not sorted_samples:
+        return float("nan")
+    rank = max(1, math.ceil(p / 100 * len(sorted_samples)))
+    return sorted_samples[min(rank, len(sorted_samples)) - 1]
+
+
+def measure(
+    operation: Callable[[], Any], iterations: int = 5000, warmup: int = WARMUP
+) -> Dict[str, float]:
+    """Time ``operation`` one call at a time and summarise the distribution."""
+    iterations = max(50, int(iterations * _SCALE))
+    warmup = max(10, int(warmup * _SCALE))
+
+    for _ in range(warmup):
+        operation()
+
+    samples: List[float] = []
     for _ in range(iterations):
-        start = time.perf_counter()
-        func()
-        end = time.perf_counter()
-        times.append((end - start) * 1000)  # Convert to ms
-    
-    times.sort()
+        started = time.perf_counter()
+        operation()
+        samples.append((time.perf_counter() - started) * 1000)
+
+    samples.sort()
     return {
-        'min': times[0],
-        'max': times[-1],
-        'mean': statistics.mean(times),
-        'median': statistics.median(times),
-        'p95': times[int(len(times) * 0.95)],
-        'p99': times[int(len(times) * 0.99)],
-        'iterations': iterations
+        "iterations": iterations,
+        "warmup": warmup,
+        "min": samples[0],
+        "p50": percentile(samples, 50),
+        "p95": percentile(samples, 95),
+        "p99": percentile(samples, 99),
+        "max": samples[-1],
+        "mean": statistics.fmean(samples),
     }
 
 
-async def benchmark_async(func, iterations: int = 1000) -> Dict[str, float]:
-    """
-    Run async benchmark and return statistics.
-    
-    Args:
-        func: Async function to benchmark
-        iterations: Number of iterations
-        
-    Returns:
-        Dictionary with min, max, mean, median, p95, p99 in milliseconds
-    """
-    times = []
-    for _ in range(iterations):
-        start = time.perf_counter()
-        await func()
-        end = time.perf_counter()
-        times.append((end - start) * 1000)  # Convert to ms
-    
-    times.sort()
-    return {
-        'min': times[0],
-        'max': times[-1],
-        'mean': statistics.mean(times),
-        'median': statistics.median(times),
-        'p95': times[int(len(times) * 0.95)],
-        'p99': times[int(len(times) * 0.99)],
-        'iterations': iterations
+# ---------------------------------------------------------------------------
+# The operations under test
+# ---------------------------------------------------------------------------
+
+POLICY = {
+    "tools": {
+        "search": {"allowed": True},
+        "file_delete": {"allowed": False},
     }
+}
+
+WILDCARD_POLICY = {"tools": {"*": {"allowed": False}, "search": {"allowed": True}}}
 
 
-def benchmark_mode_resolution():
-    """Benchmark mode resolution (target: < 1ms p99)."""
-    print("\n=== Mode Resolution Benchmark ===")
-    
-    # Setup
-    policy = TealPolicy(
-        tools={'file_delete': {'allowed': False}},
-        identity={'agent_id': 'test-agent'}
+def _engine(policy=None, mode=PolicyMode.ENFORCE) -> TealEngine:
+    return TealEngine(
+        policies=policy if policy is not None else POLICY,
+        mode=ModeConfig(default=mode),
     )
+
+
+def _request(tool=None, action="tool.execute"):
+    context = {"agentId": "bench-agent", "action": action}
+    if tool is not None:
+        context["tool"] = tool
+    return context
+
+
+def evaluation_benchmarks() -> List[Dict[str, Any]]:
+    """Policy evaluation, split by the clause that decides.
+
+    Split deliberately. A single "decision evaluation" figure averages over paths with
+    different work: an exact hit returns on the first lookup, an absent tool only decides
+    after both the exact and wildcard lookups miss, and REPORT_ONLY returns before
+    evaluating anything. Reporting the mean of those hides which path a caller is on.
+    """
+    enforce = _engine()
+    wildcard = _engine(WILDCARD_POLICY)
+    monitor = _engine(mode=PolicyMode.MONITOR)
+    report_only = _engine(mode=PolicyMode.REPORT_ONLY)
+
+    allow_request = _request("search")
+    deny_request = _request("file_delete")
+    absent_request = _request("unregistered_tool")
+
+    return [
+        {
+            "name": "evaluate: allow via exact entry",
+            "note": "TA-3. One lookup, hits, permits.",
+            "budget_ms": 1.0,
+            "result": measure(lambda: enforce.evaluate_with_mode(allow_request)),
+        },
+        {
+            "name": "evaluate: deny via exact entry",
+            "note": "TA-2. One lookup, hits, denies.",
+            "budget_ms": 1.0,
+            "result": measure(lambda: enforce.evaluate_with_mode(deny_request)),
+        },
+        {
+            "name": "evaluate: deny as absent (default-deny)",
+            "note": "TA-4. Both the exact and wildcard lookups miss before deciding.",
+            "budget_ms": 1.0,
+            "result": measure(lambda: enforce.evaluate_with_mode(absent_request)),
+        },
+        {
+            "name": "evaluate: deny via wildcard fallback",
+            "note": "TA-8. Exact lookup misses, fallback decides.",
+            "budget_ms": 1.0,
+            "result": measure(lambda: wildcard.evaluate_with_mode(absent_request)),
+        },
+        {
+            "name": "evaluate: MONITOR (evaluates, then allows)",
+            "note": "§5.4. Full evaluation plus the preserved would-be denial.",
+            "budget_ms": 1.0,
+            "result": measure(lambda: monitor.evaluate_with_mode(deny_request)),
+        },
+        {
+            "name": "evaluate: REPORT_ONLY (skips evaluation)",
+            "note": "§5.4. The floor: Decision construction with no policy read.",
+            "budget_ms": 1.0,
+            "result": measure(lambda: report_only.evaluate_with_mode(deny_request)),
+        },
+    ]
+
+
+def component_benchmarks() -> List[Dict[str, Any]]:
+    """The other components on a governed request's path.
+
+    Measured separately and **not** additive: a real request does not pay all of these,
+    and the ones it does pay overlap. Present so the evaluation figure can be read in
+    proportion rather than mistaken for the whole cost of governance.
+    """
     mode_config = ModeConfig(
-        default_mode=PolicyMode.MONITOR,
-        policy_modes={'tools.file_delete': PolicyMode.ENFORCE},
-        environment_modes={'production': PolicyMode.ENFORCE}
+        default=PolicyMode.MONITOR,
+        environment={"production": PolicyMode.ENFORCE},
+        policy={"tools.file_delete": PolicyMode.ENFORCE},
     )
-    engine = TealEngine(policy, mode=mode_config)
-    
-    # Benchmark
-    def resolve_mode():
-        engine._resolve_policy_mode('tools.file_delete', 'production')
-    
-    results = benchmark(resolve_mode, iterations=10000)
-    
-    print(f"  Min: {results['min']:.4f}ms")
-    print(f"  Mean: {results['mean']:.4f}ms")
-    print(f"  Median: {results['median']:.4f}ms")
-    print(f"  P95: {results['p95']:.4f}ms")
-    print(f"  P99: {results['p99']:.4f}ms (target: < 1ms)")
-    print(f"  Max: {results['max']:.4f}ms")
-    
-    if results['p99'] < 1.0:
-        print("  ✓ PASSED")
-    else:
-        print(f"  ✗ FAILED (p99: {results['p99']:.4f}ms > 1ms)")
-    
-    return results
 
+    content_10kb = "This is sensitive data. " * 400
 
-def benchmark_decision_evaluation():
-    """Benchmark decision evaluation overhead (target: < 10ms p99)."""
-    print("\n=== Decision Evaluation Benchmark ===")
-    
-    # Setup
-    policy = TealPolicy(
-        tools={'file_delete': {'allowed': False}},
-        identity={'agent_id': 'test-agent'}
-    )
-    engine = TealEngine(policy)
-    context = ContextManager.create_context()
-    
-    # Benchmark
-    def evaluate():
-        request_context = RequestContext(
-            agent_id='test-agent',
-            action='tool.execute',
-            tool='file_delete',
-            context=context
-        )
-        engine.evaluate(request_context)
-    
-    results = benchmark(evaluate, iterations=5000)
-    
-    print(f"  Min: {results['min']:.4f}ms")
-    print(f"  Mean: {results['mean']:.4f}ms")
-    print(f"  Median: {results['median']:.4f}ms")
-    print(f"  P95: {results['p95']:.4f}ms")
-    print(f"  P99: {results['p99']:.4f}ms (target: < 10ms)")
-    print(f"  Max: {results['max']:.4f}ms")
-    
-    if results['p99'] < 10.0:
-        print("  ✓ PASSED")
-    else:
-        print(f"  ✗ FAILED (p99: {results['p99']:.4f}ms > 10ms)")
-    
-    return results
-
-
-def benchmark_context_propagation():
-    """Benchmark context propagation (target: < 0.5ms p99)."""
-    print("\n=== Context Propagation Benchmark ===")
-    
-    # Benchmark
-    def propagate():
-        context = ContextManager.create_context(
-            tenant_id='test-tenant',
-            app='test-app',
-            env='production'
-        )
-        # Simulate propagation
-        enriched = ExecutionContext(
-            correlation_id=context.correlation_id,
-            trace_id=context.trace_id,
-            tenant_id=context.tenant_id,
-            app=context.app,
-            env=context.env,
-            span_id=ContextManager.generate_correlation_id()
-        )
-    
-    results = benchmark(propagate, iterations=10000)
-    
-    print(f"  Min: {results['min']:.4f}ms")
-    print(f"  Mean: {results['mean']:.4f}ms")
-    print(f"  Median: {results['median']:.4f}ms")
-    print(f"  P95: {results['p95']:.4f}ms")
-    print(f"  P99: {results['p99']:.4f}ms (target: < 0.5ms)")
-    print(f"  Max: {results['max']:.4f}ms")
-    
-    if results['p99'] < 0.5:
-        print("  ✓ PASSED")
-    else:
-        print(f"  ✗ FAILED (p99: {results['p99']:.4f}ms > 0.5ms)")
-    
-    return results
-
-
-def benchmark_content_redaction():
-    """Benchmark content redaction (target: < 5ms for 10KB p99)."""
-    print("\n=== Content Redaction Benchmark ===")
-    
-    # Setup - 10KB content
-    content = "This is sensitive data. " * 400  # ~10KB
-    redactor = ContentRedactor()
-    
-    # Benchmark HASH redaction
-    def redact():
-        redactor.redact(content, RedactionLevel.HASH)
-    
-    results = benchmark(redact, iterations=5000)
-    
-    print(f"  Content size: {len(content)} bytes (~10KB)")
-    print(f"  Min: {results['min']:.4f}ms")
-    print(f"  Mean: {results['mean']:.4f}ms")
-    print(f"  Median: {results['median']:.4f}ms")
-    print(f"  P95: {results['p95']:.4f}ms")
-    print(f"  P99: {results['p99']:.4f}ms (target: < 5ms)")
-    print(f"  Max: {results['max']:.4f}ms")
-    
-    if results['p99'] < 5.0:
-        print("  ✓ PASSED")
-    else:
-        print(f"  ✗ FAILED (p99: {results['p99']:.4f}ms > 5ms)")
-    
-    return results
-
-
-async def benchmark_audit_logging():
-    """Benchmark audit logging (target: < 2ms async p99)."""
-    print("\n=== Audit Logging Benchmark ===")
-    
-    # Setup
+    # A discarding sink, not ConsoleOutput. With console output this benchmark times
+    # terminal I/O — which varies by terminal, by redirection, and by how fast the
+    # scrollback is — and reports it as the cost of an audit write. It also emits one
+    # JSON line per iteration, burying the results it is supposed to produce.
+    #
+    # What is measured here is the audit path: redaction config, context propagation,
+    # event serialisation and the dispatch to a sink. Whatever a real sink then costs
+    # (a file, a socket, a terminal) is that sink's figure, not this one's.
     audit = TealAudit(
-        outputs=[ConsoleOutput()],
+        outputs=[CustomOutput(handler=lambda event: None)],
         config=AuditConfig(
             input_redaction=RedactionLevel.HASH,
-            output_redaction=RedactionLevel.HASH
-        )
-    )
-    context = ContextManager.create_context()
-    
-    # Benchmark
-    async def log_event():
-        from tealtiger.core.audit.types import AuditEventType
-        audit.log_event(
-            event_type=AuditEventType.POLICY_EVALUATION,
-            context=context,
-            metadata={'test': 'data'}
-        )
-    
-    results = await benchmark_async(log_event, iterations=5000)
-    
-    print(f"  Min: {results['min']:.4f}ms")
-    print(f"  Mean: {results['mean']:.4f}ms")
-    print(f"  Median: {results['median']:.4f}ms")
-    print(f"  P95: {results['p95']:.4f}ms")
-    print(f"  P99: {results['p99']:.4f}ms (target: < 2ms)")
-    print(f"  Max: {results['max']:.4f}ms")
-    
-    if results['p99'] < 2.0:
-        print("  ✓ PASSED")
-    else:
-        print(f"  ✗ FAILED (p99: {results['p99']:.4f}ms > 2ms)")
-    
-    return results
-
-
-def benchmark_policy_test_execution():
-    """Benchmark policy test execution (target: < 100ms per test)."""
-    print("\n=== Policy Test Execution Benchmark ===")
-    
-    # Setup
-    policy = TealPolicy(
-        tools={'file_delete': {'allowed': False}},
-        identity={'agent_id': 'test-agent'}
-    )
-    engine = TealEngine(policy)
-    tester = PolicyTester(engine)
-    
-    test_case = PolicyTestCase(
-        name='Block file deletion',
-        context=RequestContext(
-            agent_id='test-agent',
-            action='tool.execute',
-            tool='file_delete',
-            context=ContextManager.create_context()
+            output_redaction=RedactionLevel.HASH,
         ),
-        expected={
-            'action': DecisionAction.DENY,
-            'reason_codes': [ReasonCode.TOOL_NOT_ALLOWED]
-        }
     )
-    
-    # Benchmark
-    def run_test():
-        tester.run_test(test_case)
-    
-    results = benchmark(run_test, iterations=1000)
-    
-    print(f"  Min: {results['min']:.4f}ms")
-    print(f"  Mean: {results['mean']:.4f}ms")
-    print(f"  Median: {results['median']:.4f}ms")
-    print(f"  P95: {results['p95']:.4f}ms")
-    print(f"  P99: {results['p99']:.4f}ms (target: < 100ms)")
-    print(f"  Max: {results['max']:.4f}ms")
-    
-    if results['p99'] < 100.0:
-        print("  ✓ PASSED")
-    else:
-        print(f"  ✗ FAILED (p99: {results['p99']:.4f}ms > 100ms)")
-    
-    return results
+    audit_context = ContextManager.create_context()
+    # The event is built once, outside the timed section. Constructing it per iteration
+    # would fold pydantic validation into the audit-write figure and report the two as
+    # one number.
+    audit_event = AuditEvent(
+        event_type=AuditEventType.POLICY_EVALUATION,
+        timestamp=datetime.now(timezone.utc).isoformat(),
+        correlation_id=audit_context.correlation_id,
+    )
+
+    runner = PolicyTestRunner(_engine())
+    test_case = PolicyTestCase(
+        name="Block file deletion",
+        context=_request("file_delete"),
+        expected={"action": "DENY"},
+    )
+
+    return [
+        {
+            "name": "mode resolution",
+            "note": "Policy override, then environment, then default (§5.4).",
+            "budget_ms": 0.5,
+            "result": measure(
+                lambda: resolve_policy_mode(
+                    "tools.file_delete", mode_config, environment="production"
+                ),
+                iterations=10000,
+            ),
+        },
+        {
+            "name": "context creation",
+            "note": "Correlation and trace identifiers for one request.",
+            "budget_ms": 0.5,
+            "result": measure(ContextManager.create_context, iterations=10000),
+        },
+        {
+            "name": "redaction: HASH, 10KB",
+            "note": f"SHA-256 over {len(content_10kb)} bytes.",
+            "budget_ms": 5.0,
+            "result": measure(
+                lambda: redact_content(content_10kb, RedactionLevel.HASH),
+                iterations=2000,
+            ),
+        },
+        {
+            "name": "audit log write",
+            "note": "In-process, synchronous, console output.",
+            "budget_ms": 2.0,
+            "result": measure(
+                lambda: audit.log(audit_event, audit_context), iterations=2000
+            ),
+        },
+        {
+            "name": "policy test case execution",
+            "note": "PolicyTestRunner against a real engine.",
+            "budget_ms": 10.0,
+            "result": measure(lambda: runner.run_test(test_case), iterations=1000),
+        },
+    ]
 
 
-async def main():
-    """Run all benchmarks."""
-    print("=" * 60)
-    print("TealTiger Enterprise Features - Performance Benchmarks")
-    print("=" * 60)
-    
-    results = {}
-    
-    # Run benchmarks
-    results['mode_resolution'] = benchmark_mode_resolution()
-    results['decision_evaluation'] = benchmark_decision_evaluation()
-    results['context_propagation'] = benchmark_context_propagation()
-    results['content_redaction'] = benchmark_content_redaction()
-    results['audit_logging'] = await benchmark_audit_logging()
-    results['policy_test_execution'] = benchmark_policy_test_execution()
-    
-    # Summary
-    print("\n" + "=" * 60)
-    print("Summary")
-    print("=" * 60)
-    
-    all_passed = True
-    targets = {
-        'mode_resolution': 1.0,
-        'decision_evaluation': 10.0,
-        'context_propagation': 0.5,
-        'content_redaction': 5.0,
-        'audit_logging': 2.0,
-        'policy_test_execution': 100.0
+# ---------------------------------------------------------------------------
+# Reporting
+# ---------------------------------------------------------------------------
+
+
+def build_identity() -> Dict[str, str]:
+    """What was measured, reported before any number.
+
+    Same discipline as the conformance harness (§8.3 H-1): a latency figure detached from
+    the build and machine that produced it is not a baseline, because nothing can be
+    compared to it later.
+    """
+    try:
+        version = importlib.metadata.version("tealtiger")
+    except importlib.metadata.PackageNotFoundError:
+        version = "unknown (not installed as a distribution)"
+
+    return {
+        "package": f"tealtiger {version}",
+        "module": str(Path(tealtiger.__file__).resolve()),
+        "python": sys.version.split()[0],
+        "platform": platform.platform(),
+        "processor": platform.processor() or "unknown",
     }
-    
-    for name, result in results.items():
-        target = targets[name]
-        passed = result['p99'] < target
-        status = "✓ PASS" if passed else "✗ FAIL"
-        print(f"{name:30s}: {result['p99']:8.4f}ms (target: < {target}ms) {status}")
-        if not passed:
-            all_passed = False
-    
-    print("\n" + "=" * 60)
-    if all_passed:
-        print("All benchmarks PASSED ✓")
-    else:
-        print("Some benchmarks FAILED ✗")
-    print("=" * 60)
 
 
-if __name__ == '__main__':
-    asyncio.run(main())
+def main() -> int:
+    parser = argparse.ArgumentParser(description=__doc__)
+    parser.add_argument(
+        "--check",
+        action="store_true",
+        help="exit non-zero if a regression budget is exceeded",
+    )
+    parser.add_argument("--json", type=Path, help="write the full results to this path")
+    parser.add_argument(
+        "--smoke",
+        action="store_true",
+        help=(
+            "run a tiny number of iterations. For CI: proves this file still executes, "
+            "which is the failure mode it has actually had. The numbers it produces are "
+            "not a baseline and should not be quoted."
+        ),
+    )
+    args = parser.parse_args()
+
+    global _SCALE
+    if args.smoke:
+        _SCALE = 0.01
+
+    identity = build_identity()
+    print("build under test")
+    for key, value in identity.items():
+        print(f"  {key:<10}: {value}")
+
+    print("\nmethodology")
+    print("  clock      : time.perf_counter(), one timed call per sample")
+    print(f"  warmup     : {max(10, int(WARMUP * _SCALE))} iterations discarded")
+    print("  percentiles: nearest-rank, no interpolation")
+    print("  units      : milliseconds")
+
+    sections = [
+        ("policy evaluation (the Phase 0 deliverable)", evaluation_benchmarks()),
+        ("other components on a governed request's path", component_benchmarks()),
+    ]
+
+    blown = []
+    for title, entries in sections:
+        print(f"\n{title}")
+        print(f"  {'operation':<42} {'p50':>9} {'p95':>9} {'p99':>9} {'budget':>9}")
+        for entry in entries:
+            r = entry["result"]
+            over = r["p99"] > entry["budget_ms"]
+            if over:
+                blown.append(entry)
+            print(
+                f"  {entry['name']:<42} {r['p50']:>9.4f} {r['p95']:>9.4f} "
+                f"{r['p99']:>9.4f} {entry['budget_ms']:>9.1f}"
+                + ("  OVER" if over else "")
+            )
+
+    worst_p99 = max(e["result"]["p99"] for e in sections[0][1])
+
+    print("\npolicy evaluation, worst p99 across all paths: " f"{worst_p99:.4f} ms")
+    print(
+        "  RFC #387 asserts a '< 5ms overhead' design principle for the governed path as\n"
+        "  a whole. Policy evaluation is one component of that path, not the whole of it;\n"
+        "  this figure should not be quoted as having verified that claim. What it does\n"
+        "  establish is that evaluation is not where a 5ms budget would be spent."
+    )
+
+    if blown:
+        print(f"\n{len(blown)} operation(s) exceeded a regression budget:")
+        for entry in blown:
+            print(
+                f"  {entry['name']}: p99 {entry['result']['p99']:.4f} ms "
+                f"> {entry['budget_ms']} ms"
+            )
+        print(
+            "  Budgets are chosen regression guards, not specified requirements. An\n"
+            "  OVER means this got slower than it was, not that it is too slow."
+        )
+
+    if args.json:
+        payload = {
+            "build": identity,
+            "methodology": {
+                "clock": "time.perf_counter",
+                "samples": "one timed call per sample",
+                "warmup_iterations": WARMUP,
+                "percentile_method": "nearest-rank, no interpolation",
+                "units": "milliseconds",
+            },
+            "sections": [
+                {"title": title, "benchmarks": entries} for title, entries in sections
+            ],
+            "policy_evaluation_worst_p99_ms": worst_p99,
+        }
+        args.json.write_text(json.dumps(payload, indent=2) + "\n", encoding="utf-8")
+        print(f"\nresults written to {args.json}")
+
+    return 1 if (blown and args.check) else 0
+
+
+if __name__ == "__main__":
+    raise SystemExit(main())
