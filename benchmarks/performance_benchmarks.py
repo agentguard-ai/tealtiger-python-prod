@@ -299,7 +299,13 @@ def component_benchmarks() -> List[Dict[str, Any]]:
         },
         {
             "name": "audit log write",
-            "note": "In-process, synchronous, console output.",
+            # The note said "console output" while the code deliberately uses a
+            # discarding sink, for the reason given above. A note that contradicts the
+            # code it describes is published into the baseline artifact and read by
+            # whoever compares against it later.
+            "note": (
+                "In-process, synchronous, discarding sink. Excludes a real sink's I/O."
+            ),
             "budget_ms": 2.0,
             "result": measure(
                 lambda: audit.log(audit_event, audit_context), iterations=2000

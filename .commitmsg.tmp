@@ -1,0 +1,16 @@
+Correct the audit-sink note and re-record on a settled machine
+
+The audit benchmark's note said "console output" while the code
+deliberately uses a discarding sink, with a comment explaining why
+console output would make the figure meaningless. The note is published
+into the baseline artifact, so the artifact described something the run
+did not do.
+
+Re-recorded afterwards. The first published run and this one agree on
+p50 to within 0.0002 ms per path; the p99 tail moves by about a factor
+of two depending on what else the machine is doing, so the changelog now
+quotes p50 with the tail given as context rather than the headline.
+
+Measured back to back with the TypeScript baseline on the same machine
+so the two halves of deliverable 8 are comparable: Python evaluates at
+a p50 of 0.018-0.030 ms per path against TypeScript's 0.005-0.009 ms.
