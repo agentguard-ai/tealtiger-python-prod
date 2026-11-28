@@ -156,6 +156,19 @@ and this project adheres to [Semantic Versioning](https://semver.org/spec/v2.0.0
   Needed by anything that has an engine and must report what it is enforcing; the
   policy-test harness and the benchmark suite both wanted it.
 
+- **A recorded latency baseline** under `benchmarks/baselines/`, with the environment and
+  build that produced it. Worst p99 across all six evaluation paths: **0.0534 ms**
+  (tealtiger 1.7.0, Python 3.10.21, Windows-10-10.0.26300-SP0, AMD64). This is Phase 0
+  deliverable 8.
+
+  The first full run recorded `tealtiger 1.5.0` as the build under test while measuring
+  1.7.0 code, because the benchmark reads installed distribution metadata and an editable
+  install keeps its `dist-info` from the day it was made. The suite now compares that
+  metadata against the `version` declared in the source tree's `pyproject.toml` and writes
+  a `version_mismatch` note into the artifact when they disagree. A baseline that names the
+  wrong build is worse than no baseline, because something will be compared against it
+  later.
+
 ### Changed
 
 - **CI lints `benchmarks/` and runs the benchmark suite.** Lint scope was `src tests`, so
