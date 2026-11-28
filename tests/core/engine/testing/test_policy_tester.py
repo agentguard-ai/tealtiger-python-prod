@@ -38,8 +38,8 @@ class MockEngine:
         """Return policies."""
         return self.policies
 
-    def evaluate(self, context):
-        """Mock evaluate method."""
+    def evaluate_with_mode(self, context):
+        """Mock evaluation entry point, named as on the real TealEngine."""
         from tealtiger.core.engine.types import Decision
 
         # Simple mock logic: deny if tool is 'file_delete'
@@ -492,7 +492,7 @@ class TestPolicyTester:
             def get_policies(self):
                 return {}
 
-            def evaluate(self, context):
+            def evaluate_with_mode(self, context):
                 raise RuntimeError('Simulated engine failure')
 
         engine = FailingEngine()
@@ -588,3 +588,46 @@ class TestPolicyTestTypes:
         assert report.failed == 2
         assert report.success_rate == 0.8
         assert report.total_time == 100.0
+
+
+class TestMockEngineFidelity:
+    """Guard: the mock must not drift away from the engine it stands in for.
+
+    These tests exist because MockEngine previously defined `evaluate()`, a
+    method the real TealEngine has never had. Every test in this file passed
+    while running a suite against a real engine failed every case, so the mock
+    was hiding the defect instead of exposing it. Pin the names here: if the
+    engine renames its entry point, these fail rather than the mock quietly
+    testing an interface nobody implements.
+    """
+
+    def test_mock_methods_exist_on_real_engine(self):
+        """Every public method the mock defines must exist on TealEngine."""
+        from tealtiger.core.engine.teal_engine import TealEngine
+
+        mock_methods = {
+            name
+            for name, value in vars(MockEngine).items()
+            if callable(value) and not name.startswith('_')
+        }
+        assert mock_methods, 'MockEngine defines no public methods to check'
+
+        missing = sorted(
+            name for name in mock_methods if not hasattr(TealEngine, name)
+        )
+        assert not missing, (
+            f'MockEngine defines {missing}, which TealEngine does not have. '
+            f'The mock is testing an interface the real engine does not '
+            f'implement.'
+        )
+
+    def test_runner_calls_the_method_the_engine_provides(self):
+        """The name the runner calls must be the name the engine defines."""
+        from tealtiger.core.engine.teal_engine import TealEngine
+
+        assert hasattr(TealEngine, 'evaluate_with_mode')
+        assert not hasattr(TealEngine, 'evaluate'), (
+            'TealEngine gained an evaluate() method. Decide which entry point '
+            'PolicyTestRunner should use and what its mode semantics are, '
+            'then update this test.'
+        )

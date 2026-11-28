@@ -9,14 +9,15 @@ Run:
 
 Requirements: 7.4
 """
-import sys
 import os
-import time
 import statistics
+import sys
+import time
 
 sys.path.insert(0, os.path.join(os.path.dirname(__file__), "..", "src"))
 
 import pytest
+
 from tealtiger.observe import observe
 from tealtiger.observe.freeze_registry import FreezeRegistry
 
@@ -76,7 +77,7 @@ def test_observe_p99_overhead_under_5ms():
     p95 = latencies_sorted[len(latencies_sorted) * 95 // 100]
     p99 = latencies_sorted[len(latencies_sorted) * 99 // 100]
 
-    print(f"\n  Observe overhead (200 iterations):")
+    print("\n  Observe overhead (200 iterations):")
     print(f"    P50: {p50:.3f} ms")
     print(f"    P95: {p95:.3f} ms")
     print(f"    P99: {p99:.3f} ms")

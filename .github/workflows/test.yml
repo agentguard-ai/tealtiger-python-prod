@@ -70,7 +70,7 @@ jobs:
     
     - name: Run linter
       run: |
-        ruff check src tests
+        ruff check src tests benchmarks
     
     - name: Run tests
       run: |
@@ -149,6 +149,20 @@ jobs:
       with:
         name: conformance-results
         path: conformance-results.json
+
+    # Executes the benchmark; does NOT measure anything useful here.
+    #
+    # The point is that it runs at all. The previous version of that file was a
+    # TypeScript benchmark transliterated into Python and failed at import on line 19,
+    # so every latency target in its docstring was fiction and no number it described
+    # was ever produced. Nothing noticed, because nothing executed it — and linting
+    # would not have caught it either, since ruff does not resolve imports.
+    #
+    # --smoke runs a hundredth of the iterations in about a second. A CI runner is
+    # shared, throttled and noisy, so its timings are not a baseline and the published
+    # figures come from a quiet machine with the build identity recorded alongside them.
+    - name: Check the benchmark still runs
+      run: python benchmarks/performance_benchmarks.py --smoke
 
   security:
     runs-on: ubuntu-latest

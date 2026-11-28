@@ -58,6 +58,38 @@ and this project adheres to [Semantic Versioning](https://semver.org/spec/v2.0.0
   Groundwork for the latency baseline, which cannot be published from a clock that can
   only answer 0 or 15.6ms.
 
+- **`benchmarks/performance_benchmarks.py` could not run at all.** Line 19 imported
+  `RequestContext` from `tealtiger.core.engine.types`, a name that does not exist there;
+  the file was a transliteration of the TypeScript benchmark suite and had never been
+  executed against this package. Any attempt to collect latency numbers died with
+  `ImportError` before the first measurement.
+
+  Rewritten against the real API. It now measures eleven paths — allow and deny via an
+  exact allowlist entry, deny as absent, deny via a `"*"` fallback, `MONITOR`,
+  `REPORT_ONLY`, mode resolution, context creation, redaction, audit log write, and a
+  policy test case — reports p50/p95/p99 per path, and takes `--json <path>` to write the
+  measurements, `--check` to compare against a recorded baseline, and `--smoke` for a fast
+  run that proves the suite still imports and executes.
+
+  It also declines to overstate its own result. RFC #387's "< 5ms overhead" is a design
+  principle for the whole governed path; evaluation is one component of it. The output says
+  so, so the number cannot be lifted out of context and quoted as having verified that
+  claim.
+
+- **`PolicyTestRunner` called `engine.evaluate()`**, which `TealEngine` has never had. Every
+  case in a suite run against a real engine reported FAILED with `'TealEngine' object has
+  no attribute 'evaluate'`. Now calls `evaluate_with_mode()`.
+
+  Fixed in the runner rather than by adding an `evaluate()` alias to the engine: a second
+  entry point would have ambiguous mode semantics, and the README states plainly that no
+  such method exists.
+
+  **Why the existing tests did not catch it.** The suite's `MockEngine` defined `evaluate()`
+  too, so the mock implemented an interface nobody had. Every test passed while the feature
+  was broken for every real caller. The mock now uses the engine's method name, a new test
+  asserts that every public method the mock defines exists on `TealEngine`, and a further
+  test file exercises the runner against a real engine rather than a mock.
+
 ### Added
 
 - **`validate_policy()`** — check a policy document before the engine has to evaluate it.
@@ -119,6 +151,32 @@ and this project adheres to [Semantic Versioning](https://semver.org/spec/v2.0.0
   Note that this package has a smaller version of the same split: `tealtiger.policy`'s
   `PolicyBuilder` builds a rules-and-conditions `Policy` the engine also cannot evaluate.
   The new functions document which policy they take, and the top-level import block says so.
+
+- **`TealEngine.get_policies()`** — returns the policy document the engine is holding.
+  Needed by anything that has an engine and must report what it is enforcing; the
+  policy-test harness and the benchmark suite both wanted it.
+
+- **A recorded latency baseline** under `benchmarks/baselines/`, with the environment and
+  build that produced it. Worst p99 across all six evaluation paths: **0.0534 ms**
+  (tealtiger 1.7.0, Python 3.10.21, Windows-10-10.0.26300-SP0, AMD64). This is Phase 0
+  deliverable 8.
+
+  The first full run recorded `tealtiger 1.5.0` as the build under test while measuring
+  1.7.0 code, because the benchmark reads installed distribution metadata and an editable
+  install keeps its `dist-info` from the day it was made. The suite now compares that
+  metadata against the `version` declared in the source tree's `pyproject.toml` and writes
+  a `version_mismatch` note into the artifact when they disagree. A baseline that names the
+  wrong build is worse than no baseline, because something will be compared against it
+  later.
+
+### Changed
+
+- **CI lints `benchmarks/` and runs the benchmark suite.** Lint scope was `src tests`, so
+  the benchmark file's bad import was outside every check the pipeline made. Linting alone
+  would not have caught it either — an unresolvable import from an existing module is not a
+  lint error. `test.yml` and `publish.yml` now lint `src tests benchmarks` and add a step
+  that executes `performance_benchmarks.py --smoke`, because only execution proves the
+  suite runs.
 
 ## [1.7.0] - 2026-11-27
 
