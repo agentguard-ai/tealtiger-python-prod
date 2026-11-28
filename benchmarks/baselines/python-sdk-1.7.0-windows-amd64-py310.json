@@ -1,0 +1,194 @@
+{
+  "build": {
+    "package": "tealtiger 1.7.0",
+    "module": "C:\\work\\tealtiger-workspace\\tealtiger-python-prod\\src\\tealtiger\\__init__.py",
+    "python": "3.10.21",
+    "platform": "Windows-10-10.0.26300-SP0",
+    "processor": "AMD64 Family 23 Model 104 Stepping 1, AuthenticAMD"
+  },
+  "methodology": {
+    "clock": "time.perf_counter",
+    "samples": "one timed call per sample",
+    "warmup_iterations": 500,
+    "percentile_method": "nearest-rank, no interpolation",
+    "units": "milliseconds"
+  },
+  "sections": [
+    {
+      "title": "policy evaluation (the Phase 0 deliverable)",
+      "benchmarks": [
+        {
+          "name": "evaluate: allow via exact entry",
+          "note": "TA-3. One lookup, hits, permits.",
+          "budget_ms": 1.0,
+          "result": {
+            "iterations": 5000,
+            "warmup": 500,
+            "min": 0.02519995905458927,
+            "p50": 0.027399975806474686,
+            "p95": 0.04169996827840805,
+            "p99": 0.05339994095265865,
+            "max": 0.32130000181496143,
+            "mean": 0.029385479632765055
+          }
+        },
+        {
+          "name": "evaluate: deny via exact entry",
+          "note": "TA-2. One lookup, hits, denies.",
+          "budget_ms": 1.0,
+          "result": {
+            "iterations": 5000,
+            "warmup": 500,
+            "min": 0.027099857106804848,
+            "p50": 0.028900103643536568,
+            "p95": 0.0320998951792717,
+            "p99": 0.04620011895895004,
+            "max": 0.1626000739634037,
+            "mean": 0.0296157605946064
+          }
+        },
+        {
+          "name": "evaluate: deny as absent (default-deny)",
+          "note": "TA-4. Both the exact and wildcard lookups miss before deciding.",
+          "budget_ms": 1.0,
+          "result": {
+            "iterations": 5000,
+            "warmup": 500,
+            "min": 0.025799963623285294,
+            "p50": 0.027899863198399544,
+            "p95": 0.030199997127056122,
+            "p99": 0.042400090023875237,
+            "max": 0.12010009959340096,
+            "mean": 0.028420440526679157
+          }
+        },
+        {
+          "name": "evaluate: deny via wildcard fallback",
+          "note": "TA-8. Exact lookup misses, fallback decides.",
+          "budget_ms": 1.0,
+          "result": {
+            "iterations": 5000,
+            "warmup": 500,
+            "min": 0.026999972760677338,
+            "p50": 0.02859998494386673,
+            "p95": 0.032800016924738884,
+            "p99": 0.04760012961924076,
+            "max": 0.18390011973679066,
+            "mean": 0.029425120493397117
+          }
+        },
+        {
+          "name": "evaluate: MONITOR (evaluates, then allows)",
+          "note": "\u00a75.4. Full evaluation plus the preserved would-be denial.",
+          "budget_ms": 1.0,
+          "result": {
+            "iterations": 5000,
+            "warmup": 500,
+            "min": 0.02729985862970352,
+            "p50": 0.029299873858690262,
+            "p95": 0.04019984044134617,
+            "p99": 0.05219993181526661,
+            "max": 0.2280001062899828,
+            "mean": 0.03074745964258909
+          }
+        },
+        {
+          "name": "evaluate: REPORT_ONLY (skips evaluation)",
+          "note": "\u00a75.4. The floor: Decision construction with no policy read.",
+          "budget_ms": 1.0,
+          "result": {
+            "iterations": 5000,
+            "warmup": 500,
+            "min": 0.016700010746717453,
+            "p50": 0.017600134015083313,
+            "p95": 0.018600141629576683,
+            "p99": 0.030499882996082306,
+            "max": 0.3128000535070896,
+            "mean": 0.018164520105347037
+          }
+        }
+      ]
+    },
+    {
+      "title": "other components on a governed request's path",
+      "benchmarks": [
+        {
+          "name": "mode resolution",
+          "note": "Policy override, then environment, then default (\u00a75.4).",
+          "budget_ms": 0.5,
+          "result": {
+            "iterations": 10000,
+            "warmup": 500,
+            "min": 0.0002998858690261841,
+            "p50": 0.000400003045797348,
+            "p95": 0.000400003045797348,
+            "p99": 0.000400003045797348,
+            "max": 0.015300000086426735,
+            "mean": 0.0003606802085414529
+          }
+        },
+        {
+          "name": "context creation",
+          "note": "Correlation and trace identifiers for one request.",
+          "budget_ms": 0.5,
+          "result": {
+            "iterations": 10000,
+            "warmup": 500,
+            "min": 0.008999835699796677,
+            "p50": 0.009599840268492699,
+            "p95": 0.01409999094903469,
+            "p99": 0.017399899661540985,
+            "max": 0.1330999657511711,
+            "mean": 0.01008983023930341
+          }
+        },
+        {
+          "name": "redaction: HASH, 10KB",
+          "note": "SHA-256 over 9600 bytes.",
+          "budget_ms": 5.0,
+          "result": {
+            "iterations": 2000,
+            "warmup": 500,
+            "min": 0.010899966582655907,
+            "p50": 0.011299969628453255,
+            "p95": 0.0195999164134264,
+            "p99": 0.023700064048171043,
+            "max": 0.22369995713233948,
+            "mean": 0.012530299136415124
+          }
+        },
+        {
+          "name": "audit log write",
+          "note": "In-process, synchronous, console output.",
+          "budget_ms": 2.0,
+          "result": {
+            "iterations": 2000,
+            "warmup": 500,
+            "min": 0.026799971237778664,
+            "p50": 0.02759997732937336,
+            "p95": 0.033499905839562416,
+            "p99": 0.05150004290044308,
+            "max": 0.9894999675452709,
+            "mean": 0.029394101002253592
+          }
+        },
+        {
+          "name": "policy test case execution",
+          "note": "PolicyTestRunner against a real engine.",
+          "budget_ms": 10.0,
+          "result": {
+            "iterations": 1000,
+            "warmup": 500,
+            "min": 0.03769993782043457,
+            "p50": 0.04039984196424484,
+            "p95": 0.04610000178217888,
+            "p99": 0.0567000824958086,
+            "max": 0.10469998233020306,
+            "mean": 0.0408784004393965
+          }
+        }
+      ]
+    }
+  ],
+  "policy_evaluation_worst_p99_ms": 0.05339994095265865
+}

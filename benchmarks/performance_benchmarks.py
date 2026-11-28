@@ -65,7 +65,7 @@ import sys
 import time
 from datetime import datetime, timezone
 from pathlib import Path
-from typing import Any, Callable, Dict, List
+from typing import Any, Callable, Dict, List, Optional
 
 import tealtiger
 from tealtiger.core.audit.redaction import RedactionLevel, redact_content
@@ -331,13 +331,49 @@ def build_identity() -> Dict[str, str]:
     except importlib.metadata.PackageNotFoundError:
         version = "unknown (not installed as a distribution)"
 
-    return {
+    identity = {
         "package": f"tealtiger {version}",
         "module": str(Path(tealtiger.__file__).resolve()),
         "python": sys.version.split()[0],
         "platform": platform.platform(),
         "processor": platform.processor() or "unknown",
     }
+
+    declared = _declared_source_version()
+    if declared and declared != version:
+        # An editable install keeps its dist-info from the day it was made, so the
+        # version reported here can lag the code actually imported. The first run of
+        # this benchmark recorded "tealtiger 1.5.0" while measuring 1.7.0 code. A
+        # baseline that names the wrong build is worse than no baseline, because it
+        # will be compared against later.
+        identity["version_mismatch"] = (
+            f"installed distribution metadata says {version}, but the source tree "
+            f"imported from declares {declared} in pyproject.toml. The metadata is "
+            f"stale (reinstall with 'pip install -e .'); the measured code is "
+            f"{declared}."
+        )
+
+    return identity
+
+
+def _declared_source_version() -> Optional[str]:
+    """The version in pyproject.toml, when the imported package is this source tree.
+
+    Returns None when the imported ``tealtiger`` is an installed copy rather than a
+    checkout, in which case the distribution metadata is the only answer available and
+    there is nothing to disagree with.
+    """
+    module_dir = Path(tealtiger.__file__).resolve().parent
+    for candidate in module_dir.parents:
+        pyproject = candidate / "pyproject.toml"
+        if not pyproject.is_file():
+            continue
+        for line in pyproject.read_text(encoding="utf-8").splitlines():
+            stripped = line.strip()
+            if stripped.startswith("version") and "=" in stripped:
+                return stripped.split("=", 1)[1].strip().strip('"').strip("'")
+        return None
+    return None
 
 
 def main() -> int:
